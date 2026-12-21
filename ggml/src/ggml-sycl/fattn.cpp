@@ -311,6 +311,12 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
                 if (arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31) {
                     return BEST_FATTN_KERNEL_TILE;
                 }
+                // Xe-HPG (DG2) opt-in: the GQA-optimised TILE path (with the existing f16 conversion)
+                // is faster than the VEC kernel for Q8_0/Q4_0 KV decode. Off by default; see
+                // GGML_SYCL_FA_QUANT_DECODE_TILE=1.
+                if (g_ggml_sycl_fa_quant_decode_tile) {
+                    return BEST_FATTN_KERNEL_TILE;
+                }
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
