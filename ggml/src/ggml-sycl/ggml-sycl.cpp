@@ -168,6 +168,8 @@ int g_ggml_sycl_debug_sparse_fa = 0;
 int g_ggml_sycl_sparse_fa_margin = 256;
 int g_ggml_sycl_graph_eviction_timeout = 10;
 int g_ggml_sycl_graph_record_threshold = 8;
+// max src1->ne[1] for which oneDNN is bypassed when SYCL graphs are on (0 = bypass off)
+int g_ggml_sycl_graph_onednn_max_cols = 16;
 
 #if GGML_SYCL_DNNL
 // ask oneDNN which matmul it picks for a small f16 problem
@@ -471,6 +473,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
         g_ggml_sycl_graph_eviction_timeout = ggml_sycl_get_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
         g_ggml_sycl_graph_record_threshold = std::max(1, ggml_sycl_get_env("GGML_SYCL_GRAPH_RECORD_THRESHOLD", 8));
+        g_ggml_sycl_graph_onednn_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_GRAPH_ONEDNN_MAX_COLS", 16));
         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
         g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & 3;
         g_ggml_sycl_xmx_gather_shapes = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
@@ -612,6 +615,7 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: %d\n", g_ggml_sycl_enable_graph);
         GGML_LOG_INFO("  GGML_SYCL_GRAPH_EVICTION_TIMEOUT: %d\n", g_ggml_sycl_graph_eviction_timeout);
         GGML_LOG_INFO("  GGML_SYCL_GRAPH_RECORD_THRESHOLD: %d\n", g_ggml_sycl_graph_record_threshold);
+        GGML_LOG_INFO("  GGML_SYCL_GRAPH_ONEDNN_MAX_COLS: %d\n", g_ggml_sycl_graph_onednn_max_cols);
 #else
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: graph disabled by compile flag\n");
 #endif
@@ -7344,6 +7348,12 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
 
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
+
+    // a SYCL-graph compatible path (oneMKL) is used for small verify/decode batches when graphs are on;
+    // GGML_SYCL_GRAPH_ONEDNN_MAX_COLS=0 disables the bypass (default 16)
+    if (g_ggml_sycl_enable_graph && g_ggml_sycl_graph_onednn_max_cols > 0 && src1->ne[1] <= g_ggml_sycl_graph_onednn_max_cols) {
+        return false;
+    }
 
     // the branch order below follows the dispatch in ggml_sycl_mul_mat(); the F16 branches end in
     // a vector kernel or the batched oneMKL path, neither of which uses oneDNN

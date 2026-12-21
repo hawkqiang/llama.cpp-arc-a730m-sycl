@@ -180,6 +180,7 @@ extern int g_ggml_sycl_lightning_indexer_xmx_shapes;
 extern int g_ggml_sycl_memtrace;
 extern int g_ggml_sycl_memtrace_step;
 extern int g_ggml_sycl_graph_eviction_timeout;
+extern int g_ggml_sycl_graph_onednn_max_cols;
 
 
 #define CHECK_TRY_ERROR(expr)                                            \
