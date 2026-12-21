@@ -137,6 +137,35 @@ while ($queue.Count -gt 0) {
 
 $unresolved = @($unresolved | Sort-Object -Unique)
 
+# ------------------------------------- dynamically loaded oneAPI runtime DLLs
+# These are NOT PE imports (LoadLibrary / the UR loader resolves them at runtime)
+# but a SYCL run needs them. List = upstream windows SYCL release packaging list.
+# Without them ur_win_proxy_loader.dll cannot find ur_loader_shared / adapter.
+$dynamicRuntime = @(
+    'ur_loader_shared.dll', 'ur_adapter_level_zero.dll', 'ur_adapter_level_zero_v2.dll',
+    'ze_loader.dll',
+    'tcm.dll', 'libhwloc-15.dll', 'umf.dll',
+    'mkl_def.3.dll', 'mkl_avx2.3.dll', 'libiomp5md.dll',
+    'sycl-ls.exe'
+)
+foreach ($n in $dynamicRuntime) {
+    $dest = Join-Path $stage $n
+    if (Test-Path $dest) { continue }
+    $src = $corpusIndex[$n.ToLowerInvariant()]
+    if ($src) {
+        Copy-Item $src $dest -Force
+        $added += $n
+    } elseif (-not ($driverProvided -contains $n.ToLowerInvariant())) {
+        Write-Warning "dynamic runtime dll not found in oneAPI install: $n"
+    }
+}
+if (-not (Test-Path (Join-Path $stage 'ze_loader.dll'))) {
+    # optional: upstream also copies ze_loader.dll if found in oneAPI/LevelZero SDK tree
+    $zl = Get-ChildItem $OneApiRoot, $env:LEVEL_ZERO_V1_SDK_PATH -Recurse -Filter ze_loader.dll -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($zl) { Copy-Item $zl.FullName (Join-Path $stage 'ze_loader.dll') -Force }
+    else { Write-Warning 'ze_loader.dll not copied (driver-provided on target); upstream also ships it when available' }
+}
+
 # ------------------------------------------------ verification (must pass)
 $shipped = @(Get-ChildItem $stage -Filter *.dll | ForEach-Object { $_.Name.ToLowerInvariant() })
 $missing = @()
