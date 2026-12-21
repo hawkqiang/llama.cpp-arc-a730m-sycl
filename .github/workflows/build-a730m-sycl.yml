@@ -1,0 +1,283 @@
+name: build-a730m-sycl
+
+# Arc A730M 12GB (DG2 / Xe-HPG) targeted llama.cpp SYCL Windows x64 build.
+# Runs on GitHub hosted Windows runners, packages a portable ZIP with the
+# required Intel runtime DLLs, and uploads build-info.json / SHA256SUMS.txt.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_profile:
+        description: "Build profile: baseline | stable | experimental"
+        required: true
+        default: baseline
+        type: choice
+        options:
+          - baseline
+          - stable
+          - experimental
+      upstream_commit:
+        description: "Optional upstream commit SHA to build (default: this branch's HEAD)"
+        required: false
+        default: ""
+        type: string
+      aot_arch:
+        description: "Optional SYCL AOT arch (e.g. dg2). Empty = JIT (default, recommended)"
+        required: false
+        default: ""
+        type: string
+      build_f16:
+        description: "GGML_SYCL_F16 (upstream default OFF)"
+        required: false
+        default: "OFF"
+        type: choice
+        options:
+          - "OFF"
+          - "ON"
+      run_smoke:
+        description: "Run the CPU-fallback smoke test on the runner (no A730M GPU there)"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches:
+      - a730m-stable
+      - a730m-experimental
+      - upstream-base
+    paths:
+      - ".github/workflows/build-a730m-sycl.yml"
+      - "ggml/src/ggml-sycl/**"
+      - "a730m/**"
+      - "CMakeLists.txt"
+
+permissions:
+  contents: read
+
+# Cancel superseded builds on the same branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned to the upstream Windows SYCL CI (2026-12-20 master / b13559).
+  # ONEAPI_INSTALLER_VERSION is part of the cache keys below.
+  ONEAPI_INSTALLER_VERSION: "2026.2"
+  ONEDNN_VERSION: "2026.1"
+  WINDOWS_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b177a006-5cd9-4cb2-807f-8199cc73d53c/intel-deep-learning-essentials-2026.2.0.638_offline.exe
+  WINDOWS_ONEDNN_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/8f905666-c85c-43fb-9bd0-2618c7ecd33b/intel-onednn-2026.1.0.622_offline.exe
+  WINDOWS_DPCPP_MKL: intel.oneapi.win.cpp-dpcpp-common:intel.oneapi.win.mkl.devel:intel.oneapi.win.tbb.devel
+  WINDOWS_DNNL: intel.oneapi.win.dnnl
+  LEVEL_ZERO_SDK_VERSION: "1.34.0"
+  LEVEL_ZERO_SDK_URL: https://github.com/oneapi-src/level-zero/releases/download/v1.34.0/level-zero-win-sdk-1.34.0.zip
+  ONEAPI_ROOT: "C:/Program Files (x86)/Intel/oneAPI"
+  # Bump when the build recipe changes; part of the cache key.
+  BUILD_RECIPE_VERSION: "v1"
+
+jobs:
+  build:
+    # GitHub hosted Windows runner (has MSVC + CMake); the upstream Windows SYCL CI uses windows-2022.
+    runs-on: windows-2022
+    # Hard cap on cloud build time
+    timeout-minutes: 240
+
+    defaults:
+      run:
+        shell: pwsh
+
+    env:
+      BUILD_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.build_profile || (github.ref_name == 'upstream-base' && 'baseline' || (github.ref_name == 'a730m-experimental' && 'experimental' || 'stable')) }}
+      UPSTREAM_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.upstream_commit || '' }}
+      AOT_ARCH: ${{ github.event_name == 'workflow_dispatch' && inputs.aot_arch || '' }}
+      BUILD_F16: ${{ github.event_name == 'workflow_dispatch' && inputs.build_f16 || 'OFF' }}
+      RUN_SMOKE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_smoke || 'true' }}
+      SRC_DIR: ${{ github.workspace }}/src
+
+    steps:
+      - name: Retry guard (max 3 attempts per run)
+        run: |
+          if ([int]"${{ github.run_attempt }}" -gt 3) {
+            Write-Error "run_attempt ${{ github.run_attempt }} > 3: retry budget exhausted. Diagnose the logs from earlier attempts before re-running."
+            exit 1
+          }
+
+      - name: Checkout (this repo)
+        uses: actions/checkout@v6
+        with:
+          path: src
+          fetch-depth: 0
+
+      - name: Resolve commit info
+        run: |
+          Set-Location $env:SRC_DIR
+          if ($env:UPSTREAM_COMMIT) {
+            git fetch https://github.com/ggml-org/llama.cpp.git $env:UPSTREAM_COMMIT --depth 1
+            git checkout --detach $env:UPSTREAM_COMMIT
+          }
+          $sha = (git rev-parse HEAD).Trim()
+          "BUILD_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BUILD_SHORT=$($sha.Substring(0,12))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Building $sha (branch $env:GITHUB_REF_NAME, profile $env:BUILD_PROFILE)"
+
+      # ------------------------------------------------------------------
+      # Toolchain: Intel oneAPI (DPC++ compiler + oneMKL + TBB), oneDNN,
+      # Level Zero SDK. Same installers and component ids as the upstream
+      # Windows SYCL CI (scripts/install-oneapi.bat).
+      # ------------------------------------------------------------------
+      - name: Cache oneAPI installers (download cache only)
+        id: cache-installers
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/oneapi-downloads
+          key: oneapi-dl-${{ runner.os }}-${{ env.ONEAPI_INSTALLER_VERSION }}-${{ env.ONEDNN_VERSION }}-${{ env.LEVEL_ZERO_SDK_VERSION }}
+
+      - name: Download oneAPI installers
+        if: steps.cache-installers.outputs.cache-hit != 'true'
+        run: |
+          $dst = "$env:RUNNER_TEMP/oneapi-downloads"
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          curl.exe -L --retry 3 --retry-delay 5 -o "$dst/dle.exe" "$env:WINDOWS_DLE_URL"
+          curl.exe -L --retry 3 --retry-delay 5 -o "$dst/onednn.exe" "$env:WINDOWS_ONEDNN_URL"
+          curl.exe -L --retry 3 --retry-delay 5 -o "$dst/level-zero-sdk.zip" "$env:LEVEL_ZERO_SDK_URL"
+          Get-ChildItem $dst | Select-Object Name,Length | Format-Table -AutoSize
+
+      - name: Install oneAPI DPC++ / MKL / TBB, oneDNN, Level Zero SDK
+        timeout-minutes: 60
+        run: |
+          $dst = "$env:RUNNER_TEMP/oneapi-downloads"
+          # mirrors scripts/install-oneapi.bat but installs from the cached file
+          function Install-IntelOffline([string]$exe, [string]$components, [string]$tag) {
+            $dir = "$env:RUNNER_TEMP/webimage_$tag"
+            if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+            & cmd /c "`"$exe`" -s -x -f `"$dir`" --log `"$env:RUNNER_TEMP/extract_$tag.log`""
+            if ($LASTEXITCODE -ne 0) { throw "extract failed for $tag" }
+            & cmd /c "`"$dir\bootstrapper.exe`" -s --action install --components=$components --eula=accept -p=NEED_VS2017_INTEGRATION=0 -p=NEED_VS2019_INTEGRATION=0 -p=NEED_VS2022_INTEGRATION=0 --log-dir=`"$env:RUNNER_TEMP`""
+            if ($LASTEXITCODE -ne 0) { throw "install failed for $tag: $LASTEXITCODE" }
+            Remove-Item -Recurse -Force $dir
+          }
+          Install-IntelOffline "$dst\dle.exe" "${{ env.WINDOWS_DPCPP_MKL }}" "dle"
+          Install-IntelOffline "$dst\onednn.exe" "${{ env.WINDOWS_DNNL }}" "dnnl"
+          Expand-Archive -Path "$dst\level-zero-sdk.zip" -DestinationPath "C:/level-zero-sdk" -Force
+          "LEVEL_ZERO_V1_SDK_PATH=C:/level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (-not (Test-Path "$env:ONEAPI_ROOT\setvars.bat")) { throw "oneAPI setvars.bat missing after install" }
+          Get-ChildItem "$env:ONEAPI_ROOT" | Select-Object Name | Format-Table -AutoSize
+
+      # ------------------------------------------------------------------
+      # ccache: compilation cache. Key includes oneAPI version and the
+      # build parameters (profile, F16, recipe version).
+      # ------------------------------------------------------------------
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: a730m-sycl-${{ env.ONEAPI_INSTALLER_VERSION }}-${{ env.BUILD_PROFILE }}-f16${{ env.BUILD_F16 }}-${{ env.BUILD_RECIPE_VERSION }}-${{ env.BUILD_SHORT }}
+          max-size: 2G
+
+      # ------------------------------------------------------------------
+      # Configure + build (Release, MSVC cl + Intel icx, Ninja)
+      # ------------------------------------------------------------------
+      - name: CMake configure
+        run: |
+          Set-Location $env:SRC_DIR
+          $cmakeArgs = @(
+            '-S', '.', '-B', 'build', '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_C_COMPILER=cl',
+            '-DCMAKE_CXX_COMPILER=icx',
+            '-DGGML_SYCL=ON',
+            '-DGGML_SYCL_TARGET=INTEL',
+            "-DGGML_SYCL_F16=$env:BUILD_F16",
+            '-DGGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON',
+            '-DGGML_SYCL_DNN=ON',
+            '-DBUILD_SHARED_LIBS=ON',
+            '-DGGML_BACKEND_DL=ON',
+            '-DGGML_CPU=ON',
+            '-DGGML_CPU_ALL_VARIANTS=ON',
+            '-DGGML_NATIVE=OFF',
+            '-DLLAMA_BUILD_TESTS=ON',
+            '-DLLAMA_BUILD_SERVER=ON',
+            '-DLLAMA_CURL=OFF'
+          )
+          if ($env:AOT_ARCH) { $cmakeArgs += "-DGGML_SYCL_DEVICE_ARCH=$env:AOT_ARCH" }
+          $line = 'call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force && cmake ' + ($cmakeArgs -join ' ')
+          Write-Host $line
+          & cmd /c $line
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          Copy-Item "$env:SRC_DIR/build/CMakeCache.txt" "$env:RUNNER_TEMP/CMakeCache.txt" -Force
+
+      - name: CMake build
+        timeout-minutes: 180
+        run: |
+          Set-Location $env:SRC_DIR
+          $line = 'call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force && cmake --build build --config Release -j %NUMBER_OF_PROCESSORS%'
+          & cmd /c $line
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
+
+      - name: Show built binaries
+        run: |
+          Get-ChildItem "$env:SRC_DIR/build/bin" | Sort-Object Length -Descending |
+            Select-Object -First 80 | Format-Table Name,Length -AutoSize | Out-String -Width 200
+
+      # ------------------------------------------------------------------
+      # Package: portable ZIP, PE dependency closure via dumpbin, metadata
+      # ------------------------------------------------------------------
+      - name: Package (PE dependency analysis + build-info + checksums)
+        timeout-minutes: 30
+        run: |
+          $out = "$env:RUNNER_TEMP/a730m-out"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          & "$env:SRC_DIR/a730m/build/package.ps1" -BuildDir "$env:SRC_DIR/build" -OutDir $out -Profile "$env:BUILD_PROFILE"
+          if ($LASTEXITCODE -ne 0 -and -not $?) { throw "package failed" }
+          "OUT_DIR=$out" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem $out | Select-Object Name,Length | Format-Table -AutoSize
+
+      - name: Smoke test packaged ZIP (clean env, CPU fallback only)
+        if: ${{ env.RUN_SMOKE == 'true' }}
+        timeout-minutes: 20
+        run: |
+          $out = $env:OUT_DIR
+          $zip = Get-ChildItem $out -Filter 'llama-a730m-sycl-*-win-x64.zip' | Select-Object -First 1
+          $ex = "$env:RUNNER_TEMP/a730m-smoke"
+          if (Test-Path $ex) { Remove-Item -Recurse -Force $ex }
+          Expand-Archive -Path $zip.FullName -DestinationPath $ex -Force
+          & "$env:SRC_DIR/a730m/build/smoke-test.ps1" -PackageDir $ex
+          if ($LASTEXITCODE -ne 0) { throw "smoke test failed" }
+          # attach the smoke result to the artifact output dir
+          Copy-Item "$ex/smoke-test.json" "$out/smoke-test.json" -Force
+
+      - name: Assemble artifact contents
+        run: |
+          $out = $env:OUT_DIR
+          Copy-Item "$env:SRC_DIR/build/CMakeCache.txt" "$out/CMakeCache.txt" -Force
+          Copy-Item "$env:SRC_DIR/build/CMakeFiles/CMakeOutput.log" "$out/CMakeOutput.log" -Force -ErrorAction SilentlyContinue
+          Copy-Item "$env:SRC_DIR/build/CMakeFiles/CMakeError.log" "$out/CMakeError.log" -Force -ErrorAction SilentlyContinue
+          Get-ChildItem $out | Select-Object Name,Length | Format-Table -AutoSize
+
+      # ------------------------------------------------------------------
+      # Always upload (even on failure) so logs/artifacts survive
+      # ------------------------------------------------------------------
+      - name: Upload build artifact (on success)
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-a730m-sycl-${{ env.BUILD_PROFILE }}-win-x64
+          path: |
+            ${{ env.OUT_DIR }}/*.zip
+            ${{ env.OUT_DIR }}/build-info.json
+            ${{ env.OUT_DIR }}/SHA256SUMS.txt
+            ${{ env.OUT_DIR }}/README_zh.md
+            ${{ env.OUT_DIR }}/smoke-test.json
+            ${{ env.OUT_DIR }}/CMakeCache.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload diagnostic logs (always)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: a730m-sycl-diagnostics-${{ env.BUILD_SHORT }}-${{ github.run_attempt }}
+          path: |
+            ${{ github.workspace }}/src/build/CMakeFiles/CMakeConfigureLog.yaml
+            ${{ github.workspace }}/src/build/CMakeCache.txt
+            ${{ github.workspace }}/src/build/**/*.log
+            ${{ runner.temp }}/a730m-out/*.json
+          retention-days: 14
+          if-no-files-found: warn
