@@ -16,6 +16,7 @@ on:
           - baseline
           - stable
           - experimental
+          - profiling
       upstream_commit:
         description: "Optional upstream commit SHA to build (default: this branch's HEAD)"
         required: false
@@ -43,6 +44,7 @@ on:
     branches:
       - a730m-stable
       - a730m-experimental
+      - a730m-profiling
       - upstream-base
     paths:
       - ".github/workflows/build-a730m-sycl.yml"
@@ -85,7 +87,7 @@ jobs:
         shell: pwsh
 
     env:
-      BUILD_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.build_profile || (github.ref_name == 'upstream-base' && 'baseline' || (github.ref_name == 'a730m-experimental' && 'experimental' || 'stable')) }}
+      BUILD_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.build_profile || (github.ref_name == 'upstream-base' && 'baseline' || (github.ref_name == 'a730m-experimental' && 'experimental' || (github.ref_name == 'a730m-profiling' && 'profiling' || 'stable'))) }}
       UPSTREAM_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.upstream_commit || '' }}
       AOT_ARCH: ${{ github.event_name == 'workflow_dispatch' && inputs.aot_arch || '' }}
       BUILD_F16: ${{ github.event_name == 'workflow_dispatch' && inputs.build_f16 || 'OFF' }}
