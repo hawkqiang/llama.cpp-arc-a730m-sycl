@@ -95,6 +95,7 @@
 #include "ggml-sycl/xmx-compat.hpp"
 #include "ggml-sycl/cross_entropy_loss.hpp"
 #include "ggml-sycl/top-k-mask.hpp"
+#include "ggml-sycl/op-profiler.hpp"
 
 #define MEM_SIZE_2M	0x00200000
 #define MEM_SIZE_1G	0x40000000
@@ -7124,6 +7125,34 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
     return skip;
 }
 
+// GGML_SYCL_OP_PROFILE=1: SYCL event based per-node GPU time.
+// The queue is in-order, so a marker submitted before the node (e0) completes after all
+// previous work; a marker after it (e1) completes when the node's kernels are done.
+// The timestamp difference is GPU command time (not host enqueue time).
+struct ggml_sycl_op_prof_scope {
+    ggml_backend_sycl_context * ctx;
+    const ggml_tensor *         node;
+    sycl::event                 e0;
+    sycl::event                 e1;
+    bool                        active;
+
+    static sycl::event marker(sycl::queue * q) {
+        return q->submit([&](sycl::handler & h) { h.single_task([]() {}); });
+    }
+
+    ggml_sycl_op_prof_scope(ggml_backend_sycl_context * c, const ggml_tensor * n) : ctx(c), node(n) {
+        active = ggml_sycl_op_prof::enabled();
+        if (active) { e0 = marker(ctx->stream()); }
+    }
+    ~ggml_sycl_op_prof_scope() {
+        if (!active) return;
+        e1 = marker(ctx->stream());
+        const int64_t t0 = (int64_t) e0.get_profiling_info<sycl::info::event_profiling::command_end>();
+        const int64_t t1 = (int64_t) e1.get_profiling_info<sycl::info::event_profiling::command_end>();
+        ggml_sycl_op_prof::record(ggml_op_name(node->op), (int) node->op, (int64_t) node->ne[1], t1 - t0);
+    }
+};
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -7134,6 +7163,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
+
+        // GGML_SYCL_OP_PROFILE=1: per-node SYCL event timing across the rest of this iteration
+        ggml_sycl_op_prof_scope op_prof_scope(sycl_ctx, node);
 
         // Run the window and cache updates at the convolution.
         if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&

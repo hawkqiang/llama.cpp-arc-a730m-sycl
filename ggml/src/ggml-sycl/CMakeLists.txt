@@ -208,6 +208,10 @@ else()
 endif()
 target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_DNNL=${GGML_SYCL_DNNL})
 
+# enables the SYCL queue profiling property (dpct helper). Used by the opt-in
+# GGML_SYCL_OP_PROFILE=1 per-op GPU timer (op-profiler.cpp); no effect when unset.
+target_compile_definitions(ggml-sycl PRIVATE DPCT_PROFILING_ENABLED)
+
 if (GGML_SYCL_F16)
     add_compile_definitions(GGML_SYCL_F16)
 endif()
