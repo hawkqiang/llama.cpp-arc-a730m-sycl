@@ -151,7 +151,7 @@ jobs:
             & cmd /c "`"$exe`" -s -x -f `"$dir`" --log `"$env:RUNNER_TEMP/extract_$tag.log`""
             if ($LASTEXITCODE -ne 0) { throw "extract failed for $tag" }
             & cmd /c "`"$dir\bootstrapper.exe`" -s --action install --components=$components --eula=accept -p=NEED_VS2017_INTEGRATION=0 -p=NEED_VS2019_INTEGRATION=0 -p=NEED_VS2022_INTEGRATION=0 --log-dir=`"$env:RUNNER_TEMP`""
-            if ($LASTEXITCODE -ne 0) { throw "install failed for $tag: $LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 0) { throw "install failed for ${tag}: exit $LASTEXITCODE" }
             Remove-Item -Recurse -Force $dir
           }
           Install-IntelOffline "$dst\dle.exe" "${{ env.WINDOWS_DPCPP_MKL }}" "dle"
