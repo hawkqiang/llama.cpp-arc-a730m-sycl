@@ -19,7 +19,7 @@ Exits non-zero on failure. Writes smoke-test.json next to the package.
 #>
 param(
     [Parameter(Mandatory)] [string] $PackageDir,
-    [string] $TinyModelUrl = 'https://huggingface.co/ggml-org-dev/stories260K/resolve/main/stories260K-be.gguf',
+    [string] $TinyModelUrl = 'https://huggingface.co/ggml-org-dev/stories260K/resolve/main/stories260K.gguf',
     [string] $TinyModel = '',
     [int] $TimeoutSec = 300
 )
@@ -71,7 +71,7 @@ try {
     $r = Run-Step 'test-backend-ops --help' (Join-Path $PackageDir 'test-backend-ops.exe') @('--help')
     if ($r.code -ne 0 -and $r.code -ne 1) { throw 'test-backend-ops did not start' }
 
-    if (-not $TinyModel) { $TinyModel = Join-Path $env:RUNNER_TEMP 'stories260K-be.gguf' }
+    if (-not $TinyModel) { $TinyModel = Join-Path $env:RUNNER_TEMP 'stories260K.gguf' }
     if (-not (Test-Path $TinyModel)) {
         curl.exe -L --retry 3 -o $TinyModel $TinyModelUrl
         if ($LASTEXITCODE -ne 0) { throw 'failed to download tiny smoke model' }
