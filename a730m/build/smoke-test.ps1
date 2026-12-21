@@ -77,9 +77,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'failed to download tiny smoke model' }
     }
 
-    # CPU fallback smoke: CPU devices only (no GPU on runner)
+    # CPU fallback smoke: no offload (the runner has no GPU). --device expects a backend device
+    # name (SYCL0..), "CPU" is not a valid value; -ngl 0 keeps every layer on the CPU backend.
     $r = Run-Step 'cpu fallback completion (tiny model)' (Join-Path $PackageDir 'llama-cli.exe') @(
-        '-m', $TinyModel, '-p', 'One day, Lily met a Shoggoth', '-n', '24', '-c', '256', '--device', 'CPU', '--no-warmup', '-t', '4'
+        '-m', $TinyModel, '-p', 'One day, Lily met a Shoggoth', '-n', '24', '-c', '256', '-ngl', '0', '--no-warmup', '-t', '4'
     ) 300
     $ok = $r.code -eq 0 -and -not $r.timed_out -and ($r.text -match 'One day')
     if (-not $ok) { throw "CPU fallback completion failed (exit $($r.code))" }
