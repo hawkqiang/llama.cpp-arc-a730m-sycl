@@ -14,6 +14,8 @@
 #define GGML_SYCL_COMMON_HPP
 
 #include <cstddef>
+#include <cstdlib>
+#include <iterator>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -627,14 +629,48 @@ struct ggml_backend_sycl_context {
     }
 
 #ifdef GGML_SYCL_GRAPH
-    // Map from first node pointer to graph - allows multiple graphs per context when the
-    // computation is split across CPU/GPU (e.g. with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_sycl_graph>> sycl_graphs;
+    struct sycl_graph_key {
+        const void * first_node;
+        int          n_nodes;
+        uint64_t     shape_sig;
+
+        bool operator==(const sycl_graph_key & other) const {
+            return first_node == other.first_node && n_nodes == other.n_nodes && shape_sig == other.shape_sig;
+        }
+    };
+
+    struct sycl_graph_key_hash {
+        size_t operator()(const sycl_graph_key & k) const {
+            uint64_t h = (uint64_t)(uintptr_t) k.first_node;
+            h ^= (uint64_t) k.n_nodes * 0x9e3779b97f4a7c15ULL;
+            h ^= k.shape_sig + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return (size_t) h;
+        }
+    };
+
+    // structural graph key: allows multiple graphs per context (CPU/GPU split, speculative
+    // decoding alternating 1-token draft and N-token verify graphs) without thrashing
+    std::unordered_map<sycl_graph_key, std::unique_ptr<ggml_sycl_graph>, sycl_graph_key_hash> sycl_graphs;
 
     int64_t last_graph_eviction_sweep = 0;
     std::optional<bool> graph_compatible;
 
-    ggml_sycl_graph * sycl_graph(const void * first_node_ptr) {
+    // bounded cache; GGML_SYCL_GRAPH_MAX_CACHED (1..64, default 16)
+    static size_t ggml_sycl_graph_max_cached() {
+        static const size_t max_cached = []() -> size_t {
+            const char * env = std::getenv("GGML_SYCL_GRAPH_MAX_CACHED");
+            if (env != nullptr) {
+                int v = std::atoi(env);
+                if (v >= 1 && v <= 64) {
+                    return (size_t) v;
+                }
+            }
+            return 16;
+        }();
+        return max_cached;
+    }
+
+    ggml_sycl_graph * sycl_graph(const sycl_graph_key & key) {
         const int64_t time_now = ggml_time_us();
         const int64_t eviction_timeout_us = g_ggml_sycl_graph_eviction_timeout * 1'000'000LL;
 
@@ -650,9 +686,20 @@ struct ggml_backend_sycl_context {
             }
         }
 
-        auto it = sycl_graphs.find(first_node_ptr);
+        auto it = sycl_graphs.find(key);
         if (it == sycl_graphs.end()) {
-            it = sycl_graphs.emplace(first_node_ptr, std::make_unique<ggml_sycl_graph>()).first;
+            // bounded LRU eviction: dynamic batch/shape graphs cannot grow command-list memory unboundedly
+            const size_t max_cached = ggml_sycl_graph_max_cached();
+            while (sycl_graphs.size() >= max_cached) {
+                auto oldest = sycl_graphs.begin();
+                for (auto cand = std::next(oldest); cand != sycl_graphs.end(); ++cand) {
+                    if (cand->second->last_used_time < oldest->second->last_used_time) {
+                        oldest = cand;
+                    }
+                }
+                sycl_graphs.erase(oldest);
+            }
+            it = sycl_graphs.emplace(key, std::make_unique<ggml_sycl_graph>()).first;
         }
         it->second->last_used_time = time_now;
         return it->second.get();

@@ -7260,8 +7260,41 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 }
 
 #ifdef GGML_SYCL_GRAPH
-static const void * ggml_sycl_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+static ggml_backend_sycl_context::sycl_graph_key ggml_sycl_graph_get_key(ggml_cgraph * cgraph) {
+    auto hash_mix = [](uint64_t h, uint64_t v) -> uint64_t {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    };
+    auto hash_node = [&](uint64_t h, const ggml_tensor * t) -> uint64_t {
+        if (!t) {
+            return h;
+        }
+        h = hash_mix(h, (uint64_t) t->op);
+        h = hash_mix(h, (uint64_t) t->type);
+        h = hash_mix(h, (uint64_t) t->ne[0]);
+        h = hash_mix(h, (uint64_t) t->ne[1]);
+        h = hash_mix(h, (uint64_t) t->ne[2]);
+        h = hash_mix(h, (uint64_t) t->ne[3]);
+        return h;
+    };
+
+    uint64_t sig = 0x517cc1b727220a95ULL;
+    const int n = cgraph->n_nodes;
+    if (n > 0) {
+        // sample first 4, middle 4 and last 4 nodes in O(1) to tell draft and verify graphs apart
+        // (they can reuse the same cgraph arena, i.e. the same cgraph->nodes[0])
+        const int indices[12] = {
+            0, 1, 2, 3,
+            n / 2 - 2, n / 2 - 1, n / 2, n / 2 + 1,
+            n - 4, n - 3, n - 2, n - 1
+        };
+        for (int idx : indices) {
+            if (idx >= 0 && idx < n) {
+                sig = hash_node(sig, cgraph->nodes[idx]);
+            }
+        }
+    }
+    return { n > 0 ? (const void *) cgraph->nodes[0] : nullptr, n, sig };
 }
 
 static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph * cgraph) {
