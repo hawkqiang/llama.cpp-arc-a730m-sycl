@@ -198,7 +198,11 @@ jobs:
             '-DGGML_NATIVE=OFF',
             '-DLLAMA_BUILD_TESTS=ON',
             '-DLLAMA_BUILD_SERVER=ON',
-            '-DLLAMA_CURL=OFF'
+            '-DLLAMA_CURL=OFF',
+            # Windows runner has a system OpenSSL 3.6.5: llama binaries then import
+            # libcrypto-3-x64.dll / libssl-3-x64.dll that are not shipped. Disable HTTPS
+            # (upstream win-build-sycl.bat "no-ssl" -> -DLLAMA_OPENSSL=OFF).
+            '-DLLAMA_OPENSSL=OFF'
           )
           if ($env:AOT_ARCH) { $cmakeArgs += "-DGGML_SYCL_DEVICE_ARCH=$env:AOT_ARCH" }
           $line = 'call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force && cmake ' + ($cmakeArgs -join ' ')
