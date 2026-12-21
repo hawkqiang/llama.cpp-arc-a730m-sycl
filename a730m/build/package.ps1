@@ -159,6 +159,11 @@ Write-Host "PE dependency check passed ($($shipped.Count) DLLs shipped, $($added
 # ----------------------------------------------------------------- metadata
 $sha = $env:BUILD_SHA
 $short = if ($env:BUILD_SHORT) { $env:BUILD_SHORT } else { ($sha ?? 'unknown').Substring(0, [Math]::Min(12, ($sha ?? 'unknown').Length)) }
+# the true upstream commit is pinned in a730m/UPSTREAM_BASE; BUILD_SHA is this repo's HEAD
+# (upstream commit + build tooling + ported patch commits)
+$upstreamBaseFile = Join-Path (Split-Path $PSScriptRoot -Parent) 'UPSTREAM_BASE'
+$upstreamBase = if (Test-Path $upstreamBaseFile) { (Get-Content $upstreamBaseFile -Raw).Trim() } else { $sha }
+$upstreamBaseShort = $upstreamBase.Substring(0, [Math]::Min(12, $upstreamBase.Length))
 $repo = $env:GITHUB_REPOSITORY
 $runId = $env:GITHUB_RUN_ID
 $runNumber = $env:GITHUB_RUN_NUMBER
@@ -173,8 +178,10 @@ $buildInfo = [ordered]@{
     artifact         = "llama-a730m-sycl-$Profile-win-x64.zip"
     built_at_utc     = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     upstream_repo    = 'https://github.com/ggml-org/llama.cpp'
-    upstream_commit  = $sha
-    upstream_short   = $short
+    upstream_commit  = $upstreamBase
+    upstream_short   = $upstreamBaseShort
+    build_commit     = $sha
+    build_short      = $short
     branch           = $refName
     workflow_run     = $runUrl
     workflow_run_id  = $runId
