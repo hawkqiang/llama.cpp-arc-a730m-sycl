@@ -198,7 +198,7 @@ $buildInfo = [ordered]@{
         BUILD_SHARED_LIBS   = 'ON'
         GGML_BACKEND_DL     = 'ON'
         GGML_CPU            = 'ON'
-        GGML_CPU_ALL_VARIANTS = 'ON'
+        GGML_CPU_ALL_VARIANTS = 'OFF'
         GGML_NATIVE         = 'OFF'
     }
     files = @($files | ForEach-Object { [ordered]@{ name = $_.Name; bytes = $_.Length; sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() } })

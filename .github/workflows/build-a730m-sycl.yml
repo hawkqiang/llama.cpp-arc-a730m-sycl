@@ -71,7 +71,7 @@ env:
   LEVEL_ZERO_SDK_URL: https://github.com/oneapi-src/level-zero/releases/download/v1.34.0/level-zero-win-sdk-1.34.0.zip
   ONEAPI_ROOT: "C:/Program Files (x86)/Intel/oneAPI"
   # Bump when the build recipe changes; part of the cache key.
-  BUILD_RECIPE_VERSION: "v1"
+  BUILD_RECIPE_VERSION: "v2"
 
 jobs:
   build:
@@ -190,7 +190,11 @@ jobs:
             '-DBUILD_SHARED_LIBS=ON',
             '-DGGML_BACKEND_DL=ON',
             '-DGGML_CPU=ON',
-            '-DGGML_CPU_ALL_VARIANTS=ON',
+            # GGML_CPU_ALL_VARIANTS needs the CMake "Clang" CXX id to add -mavx512vnni etc.
+            # (ggml-cpu/CMakeLists.txt): with icx the id is IntelLLVM, the flag is not added
+            # and tiled-kernel.cpp fails with "requires target feature avx512vnni".
+            # A single portable ggml-cpu (GGML_NATIVE=OFF) keeps the CPU fallback instead.
+            '-DGGML_CPU_ALL_VARIANTS=OFF',
             '-DGGML_NATIVE=OFF',
             '-DLLAMA_BUILD_TESTS=ON',
             '-DLLAMA_BUILD_SERVER=ON',
