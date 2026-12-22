@@ -2,6 +2,8 @@
 #include "dequantize.hpp"
 #include "presets.hpp"
 
+#include <climits>
+
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t k,
                              const sycl::nd_item<3> &item_ct1) {
@@ -599,7 +601,10 @@ static void dequantize_block_nc(const void * __restrict__ vx, dst_t * __restrict
         return;
     }
 
-    const int64_t i01 = item_ct1.get_group(1);
+    const int64_t i01 = item_ct1.get_group(1) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
+    if (i01 >= ne01) {
+        return;
+    }
     const int64_t i02 = item_ct1.get_group(0) % ne02;
     const int64_t i03 = item_ct1.get_group(0) / ne02;
 
@@ -636,15 +641,112 @@ static void dequantize_block_nc_sycl(const void *    vx,
                                   const int64_t   s02,
                                   const int64_t   s03,
                                   dpct::queue_ptr stream) {
-    const dpct::dim3 num_blocks((ne00 + 2 * SYCL_DEQUANTIZE_BLOCK_SIZE - 1) / (2 * SYCL_DEQUANTIZE_BLOCK_SIZE), ne01,
-                                ne02 * ne03);
-    stream->parallel_for(sycl::nd_range<3>(num_blocks * sycl::range<3>(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE),
-                                           sycl::range<3>(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE)),
-                         [=](sycl::nd_item<3> item_ct1) {
+    // Put several short K/V rows in one work-group.
+    const int64_t items_per_row = ne00 < 2 * SYCL_DEQUANTIZE_BLOCK_SIZE ?
+        ceil_div(ne00, int64_t(2 * WARP_SIZE)) * WARP_SIZE : SYCL_DEQUANTIZE_BLOCK_SIZE;
+    const int64_t rows_per_wg = SYCL_DEQUANTIZE_BLOCK_SIZE / items_per_row;
+    const dpct::dim3 num_blocks(ceil_div(ne00, 2 * items_per_row), ceil_div(ne01, rows_per_wg), ne02 * ne03);
+    const sycl::range<3> local_size(1, rows_per_wg, items_per_row);
+    stream->parallel_for(sycl::nd_range<3>(num_blocks * local_size, local_size),
+                         [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                              GGML_UNUSED(item_ct1);
                              dequantize_block_nc<qk, qr, dequantize_kernel>(vx, y, ne00, ne01, ne02, s01, s02, s03);
                          });
 }
+// Quant blocks have only 2-byte alignment. Keep the upstream dfloat2 arithmetic and rounding.
+template <ggml_type type, typename dst_t>
+static void dequantize_block_q_0_nc(const void * __restrict__ vx, dst_t * __restrict__ y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02,
+        const int64_t s01, const int64_t s02, const int64_t s03,
+        const sycl::nd_item<3> & item_ct1) {
+    static_assert(type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0, "bad type");
+    static_assert(QK4_0 == 32 && QK8_0 == 32, "bad block size");
+    const int nth_row = ne00/8;
+    const int64_t i = item_ct1.get_global_id(2);
+    if (i >= ne01*nth_row) {
+        return;
+    }
+    const int i01 = i / nth_row;
+    const int64_t i00 = 8*(i - int64_t(i01)*nth_row);
+    const int iqs = i00 % 32;
+    const int64_t i02 = item_ct1.get_group(0) % ne02;
+    const int64_t i03 = item_ct1.get_group(0) / ne02;
+    const int64_t ib = i03*s03 + i02*s02 + int64_t(i01)*s01 + i00/32;
+    dst_t * yb = y + ((i03*ne02 + i02)*ne01 + i01)*ne00 + (i00 - iqs);
+
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        const block_q8_0 * x = (const block_q8_0 *) vx + ib;
+        const dfloat d = x->d;
+        int8_t q[8];
+        __builtin_memcpy(q, __builtin_assume_aligned(x->qs + iqs, 2), 8);
+        alignas(16) dst_t values[8];
+#pragma unroll
+        for (int k = 0; k < 8; k += 2) {
+            dfloat2 v;
+            v.x() = q[k + 0];
+            v.y() = q[k + 1];
+#ifdef GGML_SYCL_F16
+            v.s0() *= d;
+            v.s1() *= d;
+#else
+            v.x() *= d;
+            v.y() *= d;
+#endif
+            values[k + 0] = ggml_sycl_cast<dst_t>(v.x());
+            values[k + 1] = ggml_sycl_cast<dst_t>(v.y());
+        }
+        constexpr int ne_cpy = 16/sizeof(dst_t) < 8 ? 16/sizeof(dst_t) : 8;
+#pragma unroll
+        for (int k = 0; k < 8; k += ne_cpy) {
+            __builtin_memcpy(__builtin_assume_aligned(yb + iqs + k, 16), values + k, ne_cpy*sizeof(dst_t));
+        }
+    } else {
+        const block_q4_0 * x = (const block_q4_0 *) vx + ib;
+        const dfloat d = x->d;
+        uint8_t q[4];
+        __builtin_memcpy(q, __builtin_assume_aligned(x->qs + iqs/2, 2), 4);
+        alignas(16) dst_t lo[4];
+        alignas(16) dst_t hi[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            dfloat2 v;
+            v.x() = q[k] & 0xF;
+            v.y() = q[k] >> 4;
+#ifdef GGML_SYCL_F16
+            v.s0() = (v.s0() - 8.0f) * d;
+            v.s1() = (v.s1() - 8.0f) * d;
+#else
+            v.x() = (v.x() - 8.0f) * d;
+            v.y() = (v.y() - 8.0f) * d;
+#endif
+            lo[k] = ggml_sycl_cast<dst_t>(v.x());
+            hi[k] = ggml_sycl_cast<dst_t>(v.y());
+        }
+        __builtin_memcpy(__builtin_assume_aligned(yb +      iqs/2, 4*sizeof(dst_t)), lo, 4*sizeof(dst_t));
+        __builtin_memcpy(__builtin_assume_aligned(yb + 16 + iqs/2, 4*sizeof(dst_t)), hi, 4*sizeof(dst_t));
+    }
+}
+
+template <ggml_type type, int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+static void dequantize_block_q_0_nc_sycl(const void * vx, dst_t * y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t s01, const int64_t s02, const int64_t s03, dpct::queue_ptr stream) {
+    // Check before multiplying; the rounded global work-item count must fit in int.
+    const int64_t max_items = int64_t(INT_MAX) / SYCL_DEQUANTIZE_BLOCK_SIZE * SYCL_DEQUANTIZE_BLOCK_SIZE;
+    const int64_t items_per_row = ne00/8;
+    if (ne00 % qk != 0 || items_per_row == 0 || items_per_row > max_items || ne01 > max_items / items_per_row) {
+        dequantize_block_nc_sycl<qk, qr, dequantize_kernel>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, stream);
+        return;
+    }
+    const int64_t items_per_plane = ne01 * items_per_row;
+    const sycl::range<3> local_size(1, 1, SYCL_DEQUANTIZE_BLOCK_SIZE);
+    const sycl::range<3> num_blocks(ne02 * ne03, 1, ceil_div(items_per_plane, int64_t(SYCL_DEQUANTIZE_BLOCK_SIZE)));
+    stream->parallel_for(sycl::nd_range<3>(num_blocks * local_size, local_size),
+                         [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                             dequantize_block_q_0_nc<type>(vx, y, ne00, ne01, ne02, s01, s02, s03, item_ct1);
+                         });
+}
+
 template <typename src_t, typename dst_t>
 static void convert_unary_nc(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
                           const int64_t ne02, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -653,7 +755,10 @@ static void convert_unary_nc(const void * __restrict__ vx, dst_t * __restrict__ 
     const int64_t work_group_size = item_ct1.get_local_range(2);
     const int64_t global_id       = item_ct1.get_local_id(2) + work_group_size * item_ct1.get_group(2);
 
-    const int64_t i01 = item_ct1.get_group(1);
+    const int64_t i01 = item_ct1.get_group(1) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
+    if (i01 >= ne01) {
+        return;
+    }
     const int64_t i02 = item_ct1.get_group(0) % ne02;
     const int64_t i03 = item_ct1.get_group(0) / ne02;
 
@@ -668,7 +773,7 @@ static void convert_unary_nc(const void * __restrict__ vx, dst_t * __restrict__ 
     }
 }
 
-template <typename src_t, typename dst_t>
+template <typename src_t, typename dst_t, bool pack_rows = true>
 static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restrict__ y,
                                   const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
                                   const int64_t s01, const int64_t s02, const int64_t s03, dpct::queue_ptr queue) {
@@ -684,14 +789,24 @@ static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restri
     GGML_ASSERT(downsized_workgroup >= 1);
     sycl::range<3> workgroup_size(1, 1, downsized_workgroup);
 
-    queue->parallel_for(sycl::nd_range<3>(global_size * workgroup_size, workgroup_size), [=](sycl::nd_item<3> item_ct1) {
+    if (pack_rows && ne00 < SYCL_DEQUANTIZE_BLOCK_SIZE) {
+        const int64_t items_per_row = ceil_div(ne00, int64_t(WARP_SIZE)) * WARP_SIZE;
+        if (items_per_row <= downsized_workgroup) {
+            const int64_t rows_per_wg = downsized_workgroup / items_per_row;
+            workgroup_size = sycl::range<3>(1, rows_per_wg, items_per_row);
+            global_size = sycl::range<3>(ne02 * ne03, ceil_div(ne01, rows_per_wg), ceil_div(ne00, items_per_row));
+        }
+    }
+
+    queue->parallel_for(sycl::nd_range<3>(global_size * workgroup_size, workgroup_size),
+                       [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
         convert_unary_nc<src_t>(vx, y, ne00, ne01, ne02, s01, s02, s03, item_ct1);
     });
 }
 
 template <typename src_t, typename dst_t>
 static void convert_unary_sycl(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr queue) {
-    convert_unary_nc_sycl<src_t>(vx, y, k, 1, 1, 1, k, k, k, queue);
+    convert_unary_nc_sycl<src_t, dst_t, false>(vx, y, k, 1, 1, 1, k, k, k, queue);
 }
 
 
@@ -868,7 +983,7 @@ to_fp16_nc_sycl_t ggml_get_to_fp16_nc_sycl(ggml_type type) {
         case GGML_TYPE_Q1_0:
             return dequantize_block_nc_sycl<QK1_0, QR1_0, dequantize_q1_0>;
         case GGML_TYPE_Q4_0:
-            return dequantize_block_nc_sycl<QK4_0, QR4_0, dequantize_q4_0>;
+            return dequantize_block_q_0_nc_sycl<GGML_TYPE_Q4_0, QK4_0, QR4_0, dequantize_q4_0>;
         case GGML_TYPE_Q4_1:
             return dequantize_block_nc_sycl<QK4_1, QR4_1, dequantize_q4_1>;
         case GGML_TYPE_Q5_0:
@@ -876,7 +991,7 @@ to_fp16_nc_sycl_t ggml_get_to_fp16_nc_sycl(ggml_type type) {
         case GGML_TYPE_Q5_1:
             return dequantize_block_nc_sycl<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
-            return dequantize_block_nc_sycl<QK8_0, QR8_0, dequantize_q8_0>;
+            return dequantize_block_q_0_nc_sycl<GGML_TYPE_Q8_0, QK8_0, QR8_0, dequantize_q8_0>;
         default:
             return nullptr;
     }
