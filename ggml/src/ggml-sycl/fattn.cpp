@@ -21,6 +21,7 @@
 #include "fattn-onednn.hpp"
 #include "fattn-sparse.hpp"
 #include "fattn-dpas.hpp"
+#include "fattn-gqa-dec.hpp"
 
 #define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
     {                                                                                                            \
@@ -398,6 +399,11 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
                 fa_call_seq, kname, Dk,
                 (long long)cur_nkv, (long long)delta,
                 (long long)V_dbg->ne[1]);
+    }
+
+    if (ggml_sycl_fattn_gqa_decode_supported(dst)) {
+        ggml_sycl_fattn_gqa_decode(ctx, dst);
+        return;
     }
 
     const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
