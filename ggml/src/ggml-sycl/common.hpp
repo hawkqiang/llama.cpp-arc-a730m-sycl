@@ -171,6 +171,8 @@ extern int g_ggml_sycl_fa_dpas;
 // -1 = auto (Xe-HPG: TILE for quantized KV decode when n_kv >= g_ggml_sycl_fa_quant_decode_tile_min_kv), 0 = VEC, 1 = TILE
 extern int g_ggml_sycl_fa_quant_decode_tile;
 extern int g_ggml_sycl_fa_quant_decode_tile_min_kv;
+// Xe-HPG (DG2): bypass the TILE kernel at head size 256 (hangs on DG2); 1 = VEC (default), 0 = TILE
+extern int g_ggml_sycl_fa_d256_vec;
 extern int g_ggml_sycl_lightning_indexer;
 enum ggml_sycl_lightning_indexer_xmx_type {
     GGML_SYCL_LIGHTNING_INDEXER_XMX_F32  = 1 << 0,

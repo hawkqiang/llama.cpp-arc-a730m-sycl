@@ -288,6 +288,18 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_ONEDNN;
     }
 
+    // Xe-HPG (DG2): the TILE kernel at head size 256 hangs (watchdog reset) on
+    // spark2_5 / qwen35 shapes. Route D=256 to VEC on DG2 when the vector
+    // kernel is usable. GGML_SYCL_FA_D256_VEC=0 restores the TILE route.
+    if (g_ggml_sycl_fa_d256_vec != 0 && Q->ne[0] == 256 && can_use_vector_kernel &&
+        !bias_indexed && !sinks) {
+        const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
+        if (arch == gpu_arch::intel_gpu_acm_g10 || arch == gpu_arch::intel_gpu_acm_g11 ||
+            arch == gpu_arch::intel_gpu_acm_g12) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
+    }
+
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
